@@ -68,6 +68,22 @@ function descargarArchivo(nombre: string, bytes: Uint8Array) {
 }
 
 type Grupo = { codigo: string; descripcion: string; paginas: number[] };
+// Cada PDF cargado ocupa un tramo de páginas dentro del documento combinado.
+type Fuente = { nombre: string; inicio: number; paginas: number };
+
+// Une varios PDF en uno solo, en el orden recibido.
+async function unirPdfs(lista: Uint8Array[]) {
+  const { PDFDocument } = await import("pdf-lib");
+  const combinado = await PDFDocument.create();
+  const paginasPorArchivo: number[] = [];
+  for (const bytes of lista) {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const paginas = await combinado.copyPages(doc, doc.getPageIndices());
+    paginas.forEach((pagina) => combinado.addPage(pagina));
+    paginasPorArchivo.push(paginas.length);
+  }
+  return { bytes: await combinado.save(), paginasPorArchivo };
+}
 
 export default function Home() {
   const nit = useSyncExternalStore(
@@ -85,7 +101,7 @@ export default function Home() {
   const [nombreCarpetaBase, setNombreCarpetaBase] = useState("");
 
   const [archivoBytes, setArchivoBytes] = useState<Uint8Array | null>(null);
-  const [nombreArchivo, setNombreArchivo] = useState("");
+  const [fuentes, setFuentes] = useState<Fuente[]>([]);
   const [pdfDocument, setPdfDocument] = useState<PDFDocumentProxy | null>(null);
   const [miniaturas, setMiniaturas] = useState<string[]>([]);
   const [paginaActiva, setPaginaActiva] = useState(1);
@@ -102,6 +118,7 @@ export default function Home() {
   const [resultado, setResultado] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const modoAgregarRef = useRef(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const tareaCargaRef = useRef<{ destroy: () => Promise<void> } | null>(null);
 
@@ -116,6 +133,14 @@ export default function Home() {
   const totalPaginas = pdfDocument?.numPages ?? 0;
   const paginasSinTipificar = totalPaginas - Object.keys(asignaciones).length;
   const carpeta = `${prefijo}${numeroFactura}`;
+  const fuenteActiva = fuentes.find(
+    (f) => paginaActiva >= f.inicio && paginaActiva < f.inicio + f.paginas,
+  );
+
+  const abrirSelector = (agregar: boolean) => {
+    modoAgregarRef.current = agregar;
+    fileInputRef.current?.click();
+  };
 
   // Deja la pantalla lista para recibir otro PDF.
   const limpiar = async () => {
@@ -123,7 +148,7 @@ export default function Home() {
     tareaCargaRef.current = null;
     setPdfDocument(null);
     setArchivoBytes(null);
-    setNombreArchivo("");
+    setFuentes([]);
     setMiniaturas([]);
     setPaginaActiva(1);
     setSeleccionadas([]);
@@ -132,29 +157,72 @@ export default function Home() {
     setError("");
   };
 
-  // ---------- Cargar PDF ----------
-  const seleccionarArchivo = async (event: ChangeEvent<HTMLInputElement>) => {
-    const archivo = event.currentTarget.files?.[0];
+  // ---------- Cargar PDF(s) ----------
+  // Con "Agregar PDF" las páginas nuevas van al final y se conserva lo ya tipificado.
+  const seleccionarArchivos = async (event: ChangeEvent<HTMLInputElement>) => {
+    const archivos = Array.from(event.currentTarget.files ?? []);
     event.currentTarget.value = "";
-    if (!archivo) return;
+    if (archivos.length === 0) return;
 
-    await limpiar();
+    const agregar = modoAgregarRef.current && archivoBytes !== null;
+    const bytesPrevios = agregar ? archivoBytes : null;
+    const fuentesPrevias = agregar ? fuentes : [];
+    const paginasPrevias = agregar ? totalPaginas : 0;
+
+    if (!agregar) await limpiar();
     setResultado("");
+    setError("");
     setIsLoading(true);
 
+    let nombreActual = "";
     try {
-      const bytes = new Uint8Array(await archivo.arrayBuffer());
+      const nuevos: Uint8Array[] = [];
+      for (const archivo of archivos) {
+        nombreActual = archivo.name;
+        nuevos.push(new Uint8Array(await archivo.arrayBuffer()));
+      }
+      nombreActual = "";
+
+      let bytes: Uint8Array;
+      let paginasPorArchivo: number[];
+      if (!bytesPrevios && nuevos.length === 1) {
+        // Un solo archivo: se usa tal cual, sin recomponerlo.
+        bytes = nuevos[0];
+        paginasPorArchivo = [];
+      } else {
+        const union = await unirPdfs(bytesPrevios ? [bytesPrevios, ...nuevos] : nuevos);
+        bytes = union.bytes;
+        paginasPorArchivo = bytesPrevios ? union.paginasPorArchivo.slice(1) : union.paginasPorArchivo;
+      }
+
       const pdfjs = await cargarPdfjs();
       // pdf.js transfiere el buffer al worker, por eso le pasamos una copia.
       const tarea = pdfjs.getDocument({ data: bytes.slice() });
-      tareaCargaRef.current = tarea;
       const documento = await tarea.promise;
+
+      if (paginasPorArchivo.length === 0) paginasPorArchivo = [documento.numPages];
+      let inicio = paginasPrevias + 1;
+      const nuevasFuentes = archivos.map((archivo, i) => {
+        const fuente = { nombre: archivo.name, inicio, paginas: paginasPorArchivo[i] };
+        inicio += fuente.paginas;
+        return fuente;
+      });
+
+      const anterior = tareaCargaRef.current;
+      tareaCargaRef.current = tarea;
+      setMiniaturas([]);
       setArchivoBytes(bytes);
-      setNombreArchivo(archivo.name);
+      setFuentes([...fuentesPrevias, ...nuevasFuentes]);
       setPdfDocument(documento);
+      if (agregar) {
+        setPaginaActiva(paginasPrevias + 1);
+        await anterior?.destroy();
+      }
     } catch {
       setError(
-        "No se pudo abrir el archivo. Comprueba que sea un PDF válido y que no esté protegido.",
+        nombreActual
+          ? `No se pudo leer el archivo ${nombreActual}.`
+          : "No se pudo abrir alguno de los archivos. Comprueba que sean PDF válidos y que no estén protegidos.",
       );
     } finally {
       setIsLoading(false);
@@ -392,7 +460,8 @@ export default function Home() {
         className="hidden"
         type="file"
         accept=".pdf,application/pdf"
-        onChange={seleccionarArchivo}
+        multiple
+        onChange={seleccionarArchivos}
       />
 
       {/* Barra lateral */}
@@ -472,18 +541,30 @@ export default function Home() {
           <div className="flex items-center justify-between gap-2 border-b border-zinc-200 px-4 py-2">
             <h2 className="truncate text-sm font-medium">
               {pdfDocument
-                ? `${nombreArchivo} — Página ${paginaActiva} de ${totalPaginas}${
+                ? `${fuenteActiva?.nombre ?? ""}${
+                    fuentes.length > 1 ? ` (${fuentes.length} archivos)` : ""
+                  } — Página ${paginaActiva} de ${totalPaginas}${
                     asignaciones[paginaActiva] ? ` · ${asignaciones[paginaActiva]}` : ""
                   }`
                 : "Área principal"}
             </h2>
             {pdfDocument && (
-              <button
-                className="rounded-lg border border-zinc-300 px-3 py-1 text-sm hover:bg-zinc-50"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                Cambiar PDF
-              </button>
+              <div className="flex shrink-0 gap-2">
+                <button
+                  className="rounded-lg border border-zinc-300 px-3 py-1 text-sm hover:bg-zinc-50 disabled:opacity-50"
+                  onClick={() => abrirSelector(true)}
+                  disabled={isLoading}
+                >
+                  Agregar PDF
+                </button>
+                <button
+                  className="rounded-lg border border-zinc-300 px-3 py-1 text-sm hover:bg-zinc-50 disabled:opacity-50"
+                  onClick={() => abrirSelector(false)}
+                  disabled={isLoading}
+                >
+                  Cambiar PDF
+                </button>
+              </div>
             )}
           </div>
 
@@ -504,9 +585,9 @@ export default function Home() {
               <div className="flex h-full items-center justify-center">
                 <button
                   className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-700"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => abrirSelector(false)}
                 >
-                  Seleccione un archivo PDF
+                  Seleccione uno o varios archivos PDF
                 </button>
               </div>
             )}
@@ -547,11 +628,15 @@ export default function Home() {
             {Array.from({ length: totalPaginas }, (_, i) => i + 1).map((numero) => {
               const seleccionada = seleccionadas.includes(numero);
               const codigo = asignaciones[numero];
+              const inicioDe = fuentes.length > 1 ? fuentes.find((f) => f.inicio === numero) : undefined;
               return (
                 <button
                   key={numero}
                   onClick={(e) => clicMiniatura(numero, e)}
+                  title={fuentes.find((f) => numero >= f.inicio && numero < f.inicio + f.paginas)?.nombre}
                   className={`relative flex shrink-0 flex-col items-center gap-1 rounded-lg border-2 p-1 ${
+                    inicioDe && numero > 1 ? "ml-3 before:absolute before:-left-3.5 before:top-0 before:h-full before:border-l-2 before:border-dashed before:border-zinc-300 " : ""
+                  }${
                     seleccionada
                       ? "border-blue-600 bg-blue-50"
                       : numero === paginaActiva
@@ -569,7 +654,10 @@ export default function Home() {
                   ) : (
                     <div className="h-40 w-28 animate-pulse rounded bg-zinc-100" />
                   )}
-                  <span className="text-xs text-zinc-600">{numero}</span>
+                  <span className="max-w-28 truncate text-xs text-zinc-600">
+                    {numero}
+                    {inicioDe && ` · ${inicioDe.nombre}`}
+                  </span>
                   {codigo && (
                     <span className="absolute left-2 top-2 rounded bg-green-600 px-1.5 font-mono text-xs font-semibold text-white">
                       {codigo}
